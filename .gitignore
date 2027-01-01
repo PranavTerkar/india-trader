@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+# personal trading records
+trader-india/
+trader/

@@ -1,0 +1,93 @@
+# india-trader
+
+A Claude skill for planning intraday trades on India's NSE, in rupees. It scans, plans,
+sizes and checks a trade, then **keeps real-money mode locked until your own paper results
+show the method works after charges.**
+
+It has no broker connection and cannot place an order.
+
+## Prove it first
+
+Most trading tools help you take the next trade. This one also asks whether you should be
+trading at all.
+
+- **Every signal is recorded**, including the ones you skip, each time you run a live scan.
+- **Exits are graded from market prices**, after charges and slippage. Typed-in sell prices are
+  ignored. Trades logged late, or at prices that were not trading, do not count.
+- **Your picks are compared** with every signal and with random picks from the same days.
+- **Real-money tickets stay blocked** until the method passes at a fixed checkpoint (30, 50, 75,
+  100, 150... trades). They lock again if the latest 30 trades stop averaging above zero. Trying
+  more methods raises the bar for each.
+
+How often simulated methods pass within 300 trades (1,500 runs each, R = amount at risk):
+
+| true average per trade, after charges | pass |
+| --- | --- |
+| -0.1R | 1% |
+| 0 | 7% |
+| +0.1R | 39% |
+| +0.2R | 87% |
+| +0.3R | 99% (about 1 in 5 pass at 30 trades) |
+
+Passing means luck is an unlikely explanation. It does not mean the next trades will win. The
+gate controls only this tool: it cannot see trades you do not log, or stop you at your broker.
+
+## Install
+
+Written for Python 3.8 or newer, and tested on macOS with Python 3.14. Nothing to pip install,
+no API keys.
+
+```bash
+git clone https://github.com/PranavTerkar/india-trader.git ~/.claude/skills/india-trader
+```
+
+Then ask Claude things like "is NSE open", "scan the Indian market", "check Reliance for a
+breakout", "grade today's trades" or "am I ready for real money". Or run it directly:
+
+```bash
+python3 ~/.claude/skills/india-trader/india.py daily
+```
+
+## What it does
+
+| command | job |
+| --- | --- |
+| `clock` | NSE hours and 2027 holidays |
+| `daily`, `orb` | scan the Nifty 500 for daily setups, or today's opening-range breakouts |
+| `news` | recent headlines that name the company |
+| `entry`, `plan` | wait for a 5-minute close above the range, then set the stop and target |
+| `replay` | 10,000 simulated sessions, plus what the rule did on the last 60 days |
+| `size`, `ticket` | whole shares inside your limits, charges included, then PASS or BLOCKED |
+| `log`, `watch` | record fills, check the open trade |
+| `grade`, `gate` | grade the day, and see whether real money is unlocked |
+
+Your settings and records stay on your computer in `trader-india/`. Start from
+`config.example.json`. Its limits are small on purpose: Rs 4,600 a day, Rs 460 at risk.
+
+## Limits
+
+- Prices come from Yahoo Finance's unofficial endpoint. They can lag, be wrong or stop working.
+  Your broker's live price decides. Headlines come from Google News' feed, for personal use.
+- A stop may not fill at its price, or at all if the stock is locked at its lower circuit.
+- Holidays cover 2027 only (NSE circular CMTR/78111). It refuses to run in other years until
+  the list is updated.
+- Charges use Zerodha's published rates, read on 1 January 2027. Other brokers differ.
+- New: it has been tested on saved and recent data, not yet through live sessions.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+They run offline on made-up prices (`tests/make_demo.py`).
+
+## Credit and licence
+
+The setup rules and replay method are adapted from
+[day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill) by Jake Schincariol.
+MIT licence, see [LICENSE](LICENSE). Built with Claude Code. Not affiliated with NSE, Zerodha,
+Yahoo, Google or Anthropic.
+
+**Not financial advice.** This is software that reads public data and does arithmetic. Most
+people who trade intraday lose money.

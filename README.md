@@ -54,6 +54,10 @@ after charges (likely range -0.21% to +2.19%)**, and +0.45% against the average 
 same day (+0.07% to +0.83%). That is **not proven**. Stocks that were delisted or moved out of
 normal trading are missing, which probably flatters it most, since those often looked oversold first.
 
+So `track` follows that one rule forward, on prices nobody has seen, and keeps stocks that later
+fail. It takes patience: in simulations, a rule as good as the last three years passes 5% of the
+time at 12 months, 34% by 36 and 61% by 60. One with no edge passes about 1% by 60.
+
 The intraday test covers one short period, but it is a reason to stay on paper. Run `backtest` for current numbers.
 
 ## Install
@@ -86,6 +90,7 @@ python3 ~/.claude/skills/india-trader/india.py daily
 | `backtest` | test the breakout rule on the last 60 days, after charges, against random stocks |
 | `study` | find which breakouts did better on older days, then test the best once on unseen days |
 | `swing` | test the daily setups as 5 to 20 day trades over 10 years, then the best once on unseen years |
+| `track` | follow every "oversold" signal forward on paper, with the rule fixed in advance |
 | `grade`, `gate` | grade the day, and see whether real money is unlocked |
 
 Your settings and records stay on your computer in `trader-india/`. Start from

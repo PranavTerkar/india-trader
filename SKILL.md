@@ -11,7 +11,7 @@ description: >-
   stock such as Reliance, TCS, Infosys or Tata, e.g. "scan the Indian market",
   "Indian stocks under 500 rupees", "check Reliance for a breakout", "is NSE open", "grade today's trades", "am I ready for real money".
   For US stocks use the trader-* skills instead.
-argument-hint: "[clock | daily | orb | news SYMBOL | entry SYMBOL | plan | replay | size | ticket | watch | log | grade | gate | backtest | study | swing]"
+argument-hint: "[clock | daily | orb | news SYMBOL | entry SYMBOL | plan | replay | size | ticket | watch | log | grade | gate | backtest | study | swing | track]"
 ---
 
 # india-trader
@@ -39,6 +39,8 @@ python3 "${CLAUDE_SKILL_DIR}/india.py" gate                    # locked or unloc
 python3 "${CLAUDE_SKILL_DIR}/india.py" backtest                # the rule on the last 60 days, 1-2 minutes
 python3 "${CLAUDE_SKILL_DIR}/india.py" study                   # which breakouts did better, tested once
 python3 "${CLAUDE_SKILL_DIR}/india.py" swing                   # daily setups over 10 years: run in background, 5-10 minutes, 300 MB
+python3 "${CLAUDE_SKILL_DIR}/india.py" track                   # weekly: follow the oversold rule on paper, 5-10 minutes
+python3 "${CLAUDE_SKILL_DIR}/india.py" track --status          # the record so far, no download
 ```
 
 Scans cover the Nifty 500 (`--all` for every EQ stock) and skip any share that
@@ -102,6 +104,13 @@ target 4 ATR, out after 5, 10 or 20 sessions, with delivery charges and gaps thr
 searches the older years, tests the best once on the newest three, and must beat both zero and the
 average stock bought the same day. It runs once: never delete `swing.json` to retry. The rest of
 this tool (`plan`, `ticket`, `grade`, `gate`) is intraday only and cannot track an overnight trade.
+
+`track` follows one fixed rule forward: every oversold signal, bought at the next open, out within 10
+sessions. Run it weekly in the background, after 15:45 or at a weekend; it catches up on missed days,
+so an exact day does not matter, but do not leave gaps of months. It judges itself only at 12, 24,
+36, 48 and 60 full months. Report the VERDICT as printed, and say a clear answer takes years. Its
+signals are evidence, not stocks to buy, and it does not unlock `gate`. Never edit or delete
+`track.json`, or change its rule, to get a better answer.
 
 ## Settings: `trader-india/config.json`
 

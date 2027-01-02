@@ -18,6 +18,7 @@ import math
 import os
 import random
 import re
+import shutil
 import statistics
 import sys
 import time
@@ -1561,19 +1562,19 @@ def setups_by_day(c):
     return out
 
 
-def swing_exits(rows, j, stop, target):
+def swing_exits(rows, j, stop, target, holds=HOLDS):
     """Buy at the open of day j. For each holding limit: (result, exit price). The stop comes before
     the target inside a day, a gap through the stop fills at the open, and nothing fills on a day
     locked at one price."""
     done, out = None, []
-    for n in range(1, HOLDS[-1] + 1):
+    for n in range(1, holds[-1] + 1):
         _, o, h, l, c, _ = rows[j + n - 1]
         if done is None and h > l:
             if l <= stop:
                 done = ("stop", min(stop, o))
             elif h >= target:
                 done = ("target", target)
-        if n in HOLDS:
+        if n in holds:
             out.append(done or ("time", c))
     return out
 
@@ -1581,8 +1582,8 @@ def swing_exits(rows, j, stop, target):
 def swing_stock(job):
     """One stock: what every tradable day returned, and the days a setup fired. Signals use the
     close; the buy is at the next open, with a stop 2 ATR below and a target 4 ATR above."""
-    rows, c = job
-    closes, last = [x[4] for x in rows], HOLDS[-1]
+    rows, c, holds = (tuple(job) + (HOLDS,))[:3]
+    closes, last = [x[4] for x in rows], holds[-1]
     tags, tr, bad = setups_by_day(closes), [0.0], [0]
     for p, x in zip(rows, rows[1:]):
         tr.append(max(x[2], p[4]) - min(x[3], p[4]))
@@ -1603,12 +1604,12 @@ def swing_stock(job):
             continue
         buy, res = o * (1 + slip), []
         qty = int(c["budget"] // buy)
-        for how, px in swing_exits(rows, j, stop, target):
+        for how, px in swing_exits(rows, j, stop, target, holds):
             sell = px if how == "target" else px * (1 - slip)
             net = (qty * (sell - buy) - delivery_charges(qty * buy, qty * sell)) / (qty * buy)
             res.append((100 * net, 100 * (px / o - 1), how))
         d = rows[j][0]
-        b = base.setdefault(d, [0] + [0.0] * len(HOLDS))
+        b = base.setdefault(d, [0] + [0.0] * len(holds))
         b[0] += 1
         for n, x in enumerate(res):
             b[n + 1] += x[0]
@@ -1710,23 +1711,24 @@ def swing_text(z, c, stocks, dropped):
     return "\n".join(out)
 
 
-def past_days(syms, a, now):
-    """{symbol: [(date, open, high, low, close, volume)]} for 10 years, and the symbols that failed.
+def past_days(syms, a, now, span="10y"):
+    """{symbol: [(date, open, high, low, close, volume)]}, and the symbols that failed.
     Kept for the day, so a broken download resumes."""
     done = mins_of(now) >= CLOSE + 15
     upto = (now.date() if done else now.date() - dt.timedelta(days=1)).isoformat()
-    keep = os.path.join(a.dir, "years", upto)
+    ten = os.path.join(a.dir, "years", upto)
+    keep = ten if span == "10y" else os.path.join(a.dir, "recent", upto)
     os.makedirs(keep, exist_ok=True)
 
     def one(s):
         p = os.path.join(keep, s + ".json")
         try:
-            rows = load(p)
+            rows = load(p) or load(os.path.join(ten, s + ".json"))
         except Err:
             rows = None
         if rows is None:
             try:
-                res = (yahoo("/v8/finance/chart/%s.NS?range=10y&interval=1d" % urllib.parse.quote(s, safe=""))["chart"]["result"] or [None])[0]
+                res = (yahoo("/v8/finance/chart/%s.NS?range=%s&interval=1d" % (urllib.parse.quote(s, safe=""), span))["chart"]["result"] or [None])[0]
                 q = res["indicators"]["quote"][0]
                 rows = {}
                 for x in zip(res.get("timestamp") or [], q["open"], q["high"], q["low"], q["close"], q["volume"]):
@@ -1766,6 +1768,167 @@ def cmd_swing(a, now):
     save(path, {"made": now.strftime("%Y-%m-%d %H:%M"), "passed": z["passed"], "text": text, "detail": z})
     print(text)
     return 0 if z["passed"] else 1
+
+
+# ------------------------------------------------------------------ one fixed rule, followed forward
+
+TRACK = {"setup": "oversold", "hold": 10}   # the one rule swing chose; changing it starts a new record
+TRACK_CHECKS = (12, 24, 36, 48, 60)         # full months, judged at these points and never in between
+
+
+def track_stock(job):
+    """One stock from the day tracking began. -> (daily averages to add up, [signal])"""
+    sym, rows, c, start, latest = job
+    hold = TRACK["hold"]
+    base, trades, _ = swing_stock((rows, c, (hold,)))
+    done = {d: res[0] for d, tags, res in trades if TRACK["setup"] in tags}
+    tags, out = setups_by_day([x[4] for x in rows]), []
+    for i in range(29, len(rows)):
+        j, x = i + 1, rows[i]
+        if TRACK["setup"] not in tags[i] or x[4] * x[5] < c["min_turnover"]:
+            continue
+        s = {"symbol": sym, "signal": x[0]}
+        if j == len(rows):
+            if x[0] != latest:
+                continue   # halted: it has no next open yet
+            s["state"] = "to buy"
+        else:
+            e = rows[j]
+            if e[0] <= start:
+                continue
+            s["entry"] = e[0]
+            if e[0] in done:
+                s.update(state="graded", net=round(done[e[0]][0], 3), how=done[e[0]][2])
+            elif e[1] * (1 + c["slippage_pct"] / 100) > c["budget"] or e[2] == e[3]:
+                s["state"] = "no buy"
+            elif j + hold > len(rows):
+                s["state"] = "open"
+            else:
+                s["state"] = "left out"   # a demerger, a long halt or a data error: see swing_stock
+        out.append(s)
+    return {d: v for d, v in base.items() if d > start}, out
+
+
+def track_merge(doc, parts, latest):
+    """Add a run to the record. What was graded stays as it was, and every signal stays listed."""
+    sig, base = doc["signals"], {}
+    for b, found in parts:
+        for d, v in b.items():
+            w = base.setdefault(d, [0, 0.0])
+            w[0] += v[0]
+            w[1] += v[1]
+        for s in found:
+            old = sig.get("%s %s" % (s["symbol"], s["signal"]))
+            if not old or old["state"] in ("to buy", "open", "no data"):
+                sig["%s %s" % (s["symbol"], s["signal"])] = s
+    for d, (n, total) in base.items():
+        doc["average"].setdefault(d, round(total / n, 4))
+    limit = (dt.date.fromisoformat(latest) - dt.timedelta(days=45)).isoformat()
+    for s in sig.values():
+        if s["state"] in ("to buy", "open") and s["signal"] < limit:
+            s["state"] = "no data"   # it stopped trading or Yahoo dropped it: never quietly forgotten
+    doc["last"] = latest
+    return doc
+
+
+def track_judge(doc):
+    """Full months only, and a verdict only at the fixed checkpoints."""
+    sig, last = list(doc["signals"].values()), doc["last"]
+    count = {k: sum(s["state"] == k for s in sig) for k in ("graded", "open", "to buy", "no buy", "left out", "no data")}
+    graded = [s for s in sig if s["state"] == "graded" and s["entry"] in doc["average"]]
+    # a month is full once its last possible trade has been graded
+    full = (dt.date.fromisoformat(last) - dt.timedelta(days=20)).isoformat()[:7]
+    use = sorted((s["entry"], s["net"], s["net"] - doc["average"][s["entry"]]) for s in graded if s["entry"][:7] < full)
+    net, gap = months([(d, x) for d, x, _ in use]), months([(d, y) for d, _, y in use])
+    z = {"count": count, "months": len(net), "state": "TOO EARLY"}
+    if graded:
+        z.update(net=statistics.fmean(s["net"] for s in graded), won=100 * sum(s["net"] > 0 for s in graded) / len(graded),
+                 gap=statistics.fmean(s["net"] - doc["average"][s["entry"]] for s in graded))
+    at = max([n for n in TRACK_CHECKS if n <= len(net)], default=None)
+    if at:
+        def rng(v):
+            half = t_crit(0.025, len(v) - 1) * statistics.stdev(v) / math.sqrt(len(v))
+            return statistics.fmean(v) - half, statistics.fmean(v) + half
+        a, b = rng(net[:at]), rng(gap[:at])
+        lost = count["left out"] + count["no data"]
+        z.update(at=at, net_range=a, gap_range=b)
+        if a[1] < 0 or b[1] < 0:
+            z["state"] = "FAILED"
+        elif a[0] > 0 and b[0] > 0:
+            z["state"] = "PASSED" if lost <= 0.02 * len(sig) else "TOO MANY GAPS"
+        else:
+            z["state"] = "NOT PROVEN"
+    return z
+
+
+def track_text(doc, z):
+    n, out = z["count"], []
+    out.append("PAPER TRACKER: \"oversold\" stocks, bought at the next open, stop 2 ATR, target 4 ATR, out after %d sessions." % TRACK["hold"])
+    out.append("Every signal on every tradable stock since %s, prices through %s. Nothing is bought." % (doc["start"], doc["last"]))
+    out.append("\n  waiting for the next open %d, open %d, graded %d" % (n["to buy"], n["open"], n["graded"]))
+    out.append("  could not be bought %d, left out (demerger, halt, bad data) %d, prices gone %d" % (n["no buy"], n["left out"], n["no data"]))
+    if "net" in z:
+        out.append("  so far: %+.2f%% a trade after charges, %.0f%% made money, %+.2f%% against the average stock bought the same day" % (
+            z["net"], z["won"], z["gap"]))
+    nxt = next((c for c in TRACK_CHECKS if c > z["months"]), None)
+    more = " Next check at %d full months; there are %d." % (nxt, z["months"]) if nxt else ""
+    if "at" in z:
+        out.append("  at %d months: likely range %+.2f%% to %+.2f%%, and %+.2f%% to %+.2f%% against the average stock" % (
+            (z["at"],) + z["net_range"] + z["gap_range"]))
+    out.append("\nVERDICT: " + {
+        "TOO EARLY": "TOO EARLY to judge.", "NOT PROVEN": "NOT PROVEN. Luck could still explain it.",
+        "FAILED": "FAILED. It did worse than zero or the average stock by more than bad luck explains.",
+        "PASSED": "PASSED on prices nobody had seen. That is evidence, not a promise, and single trades still vary widely.",
+        "TOO MANY GAPS": "NOT PROVEN. It looks good, but too many signals have no result: look those up first."}[z["state"]] + more)
+    out.append("If it is as good as in the last three years, it has about a 5% chance of passing at 12 months, 34% at 36 and 61% by 60.")
+    return "\n".join(out)
+
+
+def cmd_track(a, now):
+    path = os.path.join(a.dir, "track.json")
+    c, doc = config(a), load(path)
+    if a.status:
+        if not doc:
+            raise Err("tracking has not started: run track first")
+        print(track_text(doc, track_judge(doc)))
+        return 0
+    if not is_live(a):
+        raise Err("track records live prices only")
+    keys = ("budget", "min_turnover", "slippage_pct")
+    if not doc:
+        doc = {"start": now.date().isoformat(), "last": "", "rule": dict(TRACK, **{k: c[k] for k in keys}),
+               "symbols": [], "signals": {}, "average": {}}
+    c = dict(c, **{k: doc["rule"][k] for k in keys})   # fixed on day one, whatever config.json says later
+    if {k: doc["rule"][k] for k in TRACK} != TRACK:
+        raise Err("track.json follows a different rule")
+    # a stock that leaves NSE's list stays on ours: dropping it would hide the failures
+    syms = sorted(set(doc["symbols"]) | set(universe(a, refresh=True)["names"]))
+    data, failed = past_days(syms, a, now, "1y")
+    if len(failed) > len(syms) / 20:
+        raise Err("prices are missing for %d of %d stocks: run it again to fetch the rest" % (len(failed), len(syms)))
+    ends = {}
+    for v in data.values():
+        ends[v[-1][0]] = ends.get(v[-1][0], 0) + 1
+    latest = max(ends, key=ends.get)
+    if latest < doc["last"]:
+        raise Err("Yahoo's prices are older than the last run: try again later")
+    jobs = [(s, v, c, doc["start"], latest) for s, v in sorted(data.items())]
+    if len(jobs) < 20:
+        parts = list(map(track_stock, jobs))
+    else:
+        with ProcessPoolExecutor(min(6, os.cpu_count() or 1)) as ex:
+            parts = list(ex.map(track_stock, jobs, chunksize=20))
+    before = len(doc["signals"])
+    doc["symbols"] = syms
+    track_merge(doc, parts, latest)
+    save(path, doc)
+    root = os.path.join(a.dir, "recent")   # this command's own downloads: keep only the newest
+    for old in sorted(x for x in os.listdir(root) if re.fullmatch(r"\d{4}-\d\d-\d\d", x))[:-1]:
+        shutil.rmtree(os.path.join(root, old))
+    print("%d new signal(s)." % (len(doc["signals"]) - before))
+    print(track_text(doc, track_judge(doc)))
+    print(NOTE)
+    return 0
 
 
 def parser():
@@ -1822,6 +1985,8 @@ def parser():
     q = add("swing", cmd_swing, "the daily setups over 10 years, checked once on unseen years")
     q.add_argument("--symbols", help="default: every EQ stock")
     q.add_argument("--fetch-only", action="store_true", help="download the prices and stop")
+    q = add("track", cmd_track, "follow every oversold signal forward on paper: run weekly")
+    q.add_argument("--status", action="store_true", help="show the record without downloading")
     add("gate", cmd_gate, "has the method earned real money yet")
     q = add("log", cmd_log, "record a fill, or list them")
     q.add_argument("side", nargs="?", choices=("buy", "sell"))

@@ -479,6 +479,93 @@ class T(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("SAVED", out)
 
+    # ---- the forward tracker
+
+    def track_days(self, rows, cuts, start):
+        """Run the tracker as if on each of several days, seeing only the prices up to then."""
+        doc = {"start": start, "last": "", "signals": {}, "average": {}}
+        for n in cuts:
+            latest = rows[n - 1][0]
+            I.track_merge(doc, [I.track_stock(("S", rows[:n], I.DEFAULTS, start, latest))], latest)
+        return doc
+
+    def falling(self):
+        """Calm for 60 days, then ten straight falls: oversold, and then a flat spell."""
+        rows = self.walk(5, 120)
+        out, c = [], 100.0
+        for i, x in enumerate(rows):
+            o = c
+            c = c * (0.97 if 60 <= i < 70 else 1.001 if i % 2 else 0.999)
+            out.append((x[0], o, max(o, c) * 1.004, min(o, c) * 0.996, c, 10 ** 7))
+        return out
+
+    def test_track_daily_and_weekly_runs_agree(self):
+        rows = self.falling()
+        start = rows[61][0]
+        daily, weekly = self.track_days(rows, range(63, 121), start), self.track_days(rows, [66, 90, 120], start)
+        self.assertEqual(daily["signals"], weekly["signals"])
+        self.assertEqual(daily["average"], weekly["average"])
+        got = [s for s in daily["signals"].values() if s["state"] == "graded"]
+        self.assertGreater(len(got), 5)
+        self.assertTrue(all(s["entry"] > start for s in got))           # nothing from before it began
+        want = {d: round(r[1][0], 3) for d, tags, r in I.swing_stock((rows, I.DEFAULTS))[1] if "oversold" in tags}
+        both = [s for s in got if s["entry"] in want]                   # swing needs 20 later days, this needs 10
+        self.assertGreater(len(both), 3)
+        for s in both:
+            self.assertEqual(s["net"], want[s["entry"]])                # the same rule swing tested
+
+    def test_track_first_evening(self):
+        rows = self.falling()[:68]
+        doc = self.track_days(rows, [68], rows[-1][0])
+        self.assertEqual([s["state"] for s in doc["signals"].values()], ["to buy"])
+
+    def test_track_never_forgets(self):
+        rows = self.falling()
+        doc = self.track_days(rows, [68], rows[61][0])
+        had = len(doc["signals"])
+        graded = dict(next(iter(doc["signals"].values())), state="graded", net=1.0)
+        doc["signals"]["S " + graded["signal"]] = graded
+        I.track_merge(doc, [], rows[118][0])                            # the stock vanished
+        self.assertEqual(len(doc["signals"]), had)
+        self.assertEqual({s["state"] for s in doc["signals"].values()}, {"graded", "no data"})
+        I.track_merge(doc, [({}, [dict(graded, net=9.0)])], rows[118][0])
+        self.assertEqual(doc["signals"]["S " + graded["signal"]]["net"], 1.0)  # a grade is never rewritten
+
+    def record(self, n, mean, avg=0.0, gone=0):
+        rng, doc = random.Random(4), {"start": "2026-12-31", "signals": {}, "average": {}}
+        for m in range(n):
+            d = "%d-%02d-10" % (2027 + m // 12, m % 12 + 1)
+            doc["average"][d] = avg
+            for i in range(20):
+                doc["signals"]["%s %d" % (d, i)] = {"symbol": "S", "signal": d, "entry": d, "state": "graded", "net": rng.gauss(mean, 3)}
+        for i in range(gone):
+            doc["signals"]["x%d" % i] = {"symbol": "X", "signal": d, "state": "no data"}
+        doc["last"] = "%d-%02d-25" % (2027 + n // 12, n % 12 + 1)
+        return doc
+
+    def test_track_verdicts(self):
+        st = lambda *x, **k: I.track_judge(self.record(*x, **k))["state"]
+        self.assertEqual(st(11, 3), "TOO EARLY")
+        self.assertEqual(st(12, 3), "PASSED")
+        self.assertEqual(st(12, 0), "NOT PROVEN")
+        self.assertEqual(st(12, -3), "FAILED")
+        self.assertEqual(st(12, 3, avg=3.0), "NOT PROVEN")              # everything rose: not an edge
+        self.assertEqual(st(12, 3, gone=10), "TOO MANY GAPS")
+        late = self.record(23, 0)
+        for k, s in late["signals"].items():
+            if s["entry"] >= "2028":
+                s["net"] += 50
+        self.assertEqual(I.track_judge(late)["state"], "NOT PROVEN")    # no peeking between checks
+        self.assertIn("VERDICT", I.track_text(late, I.track_judge(late)))
+
+    def test_track_command(self):
+        self.assertEqual(self.run_("track", "--status")[0], 2)
+        self.assertIn("live prices only", self.run_("track")[1])
+        self.put("track.json", self.record(3, 1))
+        rc, out = self.run_("track", "--status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("TOO EARLY", out)
+
     def test_after_hours(self):
         for now in ("2027-01-01 15:31", "2027-01-01 09:20", "2027-01-02 10:15"):
             self.assertEqual(self.run_("entry", "DEMO", now=now)[0], 2, now)

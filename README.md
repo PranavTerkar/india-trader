@@ -32,6 +32,30 @@ How often simulated methods pass within 300 trades (1,500 runs each, R = amount 
 Passing means luck is an unlikely explanation. It does not mean the next trades will win. The
 gate controls only this tool: it cannot see trades you do not log, or stop you at your broker.
 
+## What the past shows
+
+On 2 January 2027, `backtest` ran the standard plan on all 14,223 Nifty 500 breakouts priced up
+to Rs 4,600 in the 60 sessions to 1 January 2027. **It lost money:**
+
+| | average per trade |
+| --- | --- |
+| before charges | -0.07R |
+| after charges and slippage | -0.32R (likely range -0.38R to -0.25R) |
+| random stocks without a breakout, same minutes | -0.35R |
+
+`study` then tried 172 groups and pairs (volume, gap, time, market direction, RSI, stop distance,
+trend) on the older 40 sessions. None made money. The best, low RSI with heavy volume, averaged
+-0.06R there and -0.33R on the newest 20 sessions.
+
+`swing` tested the five daily setups as overnight trades on 2,473 stocks over 10 years. In the
+older years, 20-day breakouts did worst: -1.3% to -1.5% a trade after charges. The steadiest was
+"oversold", held up to 10 sessions. On the newest three years, used once, it averaged **+0.99%
+after charges (likely range -0.21% to +2.19%)**, and +0.45% against the average stock bought the
+same day (+0.07% to +0.83%). That is **not proven**. Stocks that were delisted or moved out of
+normal trading are missing, which probably flatters it most, since those often looked oversold first.
+
+The intraday test covers one short period, but it is a reason to stay on paper. Run `backtest` for current numbers.
+
 ## Install
 
 Written for Python 3.8 or newer, and tested on macOS with Python 3.14. Nothing to pip install,
@@ -59,6 +83,9 @@ python3 ~/.claude/skills/india-trader/india.py daily
 | `replay` | 10,000 simulated sessions, plus what the rule did on the last 60 days |
 | `size`, `ticket` | whole shares inside your limits, charges included, then PASS or BLOCKED |
 | `log`, `watch` | record fills, check the open trade |
+| `backtest` | test the breakout rule on the last 60 days, after charges, against random stocks |
+| `study` | find which breakouts did better on older days, then test the best once on unseen days |
+| `swing` | test the daily setups as 5 to 20 day trades over 10 years, then the best once on unseen years |
 | `grade`, `gate` | grade the day, and see whether real money is unlocked |
 
 Your settings and records stay on your computer in `trader-india/`. Start from

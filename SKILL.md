@@ -11,7 +11,7 @@ description: >-
   stock such as Reliance, TCS, Infosys or Tata, e.g. "scan the Indian market",
   "Indian stocks under 500 rupees", "check Reliance for a breakout", "is NSE open", "grade today's trades", "am I ready for real money".
   For US stocks use the trader-* skills instead.
-argument-hint: "[clock | daily | orb | news SYMBOL | entry SYMBOL | plan | replay | size | ticket | watch | log | grade | gate]"
+argument-hint: "[clock | daily | orb | news SYMBOL | entry SYMBOL | plan | replay | size | ticket | watch | log | grade | gate | backtest | study | swing]"
 ---
 
 # india-trader
@@ -36,6 +36,9 @@ python3 "${CLAUDE_SKILL_DIR}/india.py" log buy RELIANCE --qty 3 --price 1230.70
 python3 "${CLAUDE_SKILL_DIR}/india.py" watch                   # one check of the open trade
 python3 "${CLAUDE_SKILL_DIR}/india.py" grade                   # after 15:45: grade the day
 python3 "${CLAUDE_SKILL_DIR}/india.py" gate                    # locked or unlocked, and why
+python3 "${CLAUDE_SKILL_DIR}/india.py" backtest                # the rule on the last 60 days, 1-2 minutes
+python3 "${CLAUDE_SKILL_DIR}/india.py" study                   # which breakouts did better, tested once
+python3 "${CLAUDE_SKILL_DIR}/india.py" swing                   # daily setups over 10 years: run in background, 5-10 minutes, 300 MB
 ```
 
 Scans cover the Nifty 500 (`--all` for every EQ stock) and skip any share that
@@ -81,6 +84,24 @@ Report the gate's words as printed. Never soften "not proven", suggest switching
 pass, edit `log.json` or `signals.json`, or change the pass mark. If the user wants real money
 while it is locked, say what the results show. The gate controls only this tool: it cannot stop
 orders placed directly at the broker. Passing is evidence, not a promise.
+
+## Test the past: `backtest`
+
+Runs the standard plan on every breakout in the last 60 days of 5-minute bars, after charges,
+and compares it with random stocks bought at the same minutes. Report the VERDICT line as
+printed, including a loss. It never counts toward the gate. Do not try variations until one
+looks good: any change must be chosen on older days and judged once on newer ones.
+
+`study` searches the older 40 sessions for groups of breakouts that did better (volume, gap, time,
+market, RSI, stop distance, trend, and pairs), then tests only the best one on the newest 20. The
+result is saved, and it will not run again until 20 new sessions exist. Report its VERDICT as
+printed. Never delete `study.json` or test other groups on the newest days to get a better answer.
+
+`swing` tests the five `daily` setups as overnight trades: bought at the next open, stop 2 ATR,
+target 4 ATR, out after 5, 10 or 20 sessions, with delivery charges and gaps through the stop. It
+searches the older years, tests the best once on the newest three, and must beat both zero and the
+average stock bought the same day. It runs once: never delete `swing.json` to retry. The rest of
+this tool (`plan`, `ticket`, `grade`, `gate`) is intraday only and cannot track an overnight trade.
 
 ## Settings: `trader-india/config.json`
 

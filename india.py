@@ -7,6 +7,7 @@ and cannot place an order. Setup rules and the replay method are adapted from
 github.com/Jakeschincariol/day-trader-skill (MIT, see LICENSE). Standard library only.
 """
 import argparse
+import array
 import csv
 import datetime as dt
 import email.utils
@@ -24,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30), "IST")
@@ -134,6 +135,13 @@ def charges(buy, sell):
     txn = (buy + sell) * 0.0000307
     sebi = (buy + sell) * 0.000001
     return brok + txn + sebi + 0.18 * (brok + txn + sebi) + sell * 0.00025 + buy * 0.00003
+
+
+def delivery_charges(buy, sell):
+    """The same page's charges for shares held overnight: no brokerage, more tax, and a flat
+    Rs 15.34 each time a stock is sold, which weighs on small positions."""
+    levy = (buy + sell) * (0.0000307 + 0.000001)
+    return 1.18 * levy + (buy + sell) * 0.001 + buy * 0.00015 + 15.34
 
 
 # ------------------------------------------------------------------ files
@@ -978,19 +986,31 @@ def record_signals(a, hits, now):
     return len(day)
 
 
-def grade_signal(s, D, c):
-    """One signal under the standard plan: midpoint stop, 2R target, out at flat_by."""
-    last = (hhmm(c["flat_by"]) - OPEN) // 5 - 1
-    try:
-        p = make_plan({"price": to_tick(s["price"]), "or_high": s["or_high"], "or_low": s["or_low"]}, "or-mid", "2R", c)
-    except Err:
-        return {"res": "no plan"}
-    got = outcome(D, (hhmm(s["time"]) - OPEN) // 5, p["stop"], p["target"], last)
+def play(D, start, entry, stop, target, c):
+    """One buy at `entry`, walked from slot `start` to flat_by. r and rupees are after charges
+    and slippage, gross is before. None without bars."""
+    got = outcome(D, start, stop, target, (hhmm(c["flat_by"]) - OPEN) // 5 - 1)
     if got is None:
         return None
-    buy = p["entry"] * (1 + c["slippage_pct"] / 100)
-    r, _ = net_r(buy, p["stop"], got[0], got[1], max(1, int(c["budget"] // buy)), c["slippage_pct"])
-    return {"res": got[0], "r": round(r, 3)}
+    buy = entry * (1 + c["slippage_pct"] / 100)
+    qty = max(1, int(c["budget"] // buy))
+    r, _ = net_r(buy, stop, got[0], got[1], qty, c["slippage_pct"])
+    return {"res": got[0], "r": round(r, 3), "gross": (got[1] - entry) / (entry - stop), "rupees": r * qty * (buy - stop)}
+
+
+def standard_plan(s, c):
+    """Midpoint stop, 2R target: the plan every signal is graded on."""
+    return make_plan({"price": to_tick(s["price"]), "or_high": s["or_high"], "or_low": s["or_low"]}, "or-mid", "2R", c)
+
+
+def grade_signal(s, D, c):
+    """One signal under the standard plan, out at flat_by."""
+    try:
+        p = standard_plan(s, c)
+    except Err:
+        return {"res": "no plan"}
+    g = play(D, (hhmm(s["time"]) - OPEN) // 5, p["entry"], p["stop"], p["target"], c)
+    return g and {"res": g["res"], "r": g["r"]}
 
 
 def grade_trade(x, D, c):
@@ -1175,6 +1195,579 @@ def cmd_gate(a, now):
     return 0 if any(v["ok"] for v in st.values()) else 1
 
 
+# ------------------------------------------------------------------ test the past
+
+def pack(D):
+    """A day's bars as one flat array: 500 stocks x 60 days of dicts would need about 1 GB."""
+    x = array.array("d", [math.nan]) * (5 * BARS)
+    for k, b in D.items():
+        x[5 * k:5 * k + 5] = array.array("d", [b["o"], b["h"], b["l"], b["c"], b["v"]])
+    return x
+
+
+def unpack(x):
+    return {k: dict(zip("ohlcv", x[5 * k:5 * k + 5])) for k in range(BARS) if x[5 * k] == x[5 * k]}
+
+
+def past_bars(syms, a, now):
+    """{symbol: {date: packed bars}} of finished sessions, and the symbols that failed.
+    Downloads are kept for the day, so a second run is quick and a broken one resumes."""
+    done, today = mins_of(now) >= CLOSE + 15, now.date()
+    keep = os.path.join(a.dir, "bars", (today if done else today - dt.timedelta(days=1)).isoformat())
+    saved = argparse.Namespace(offline=keep)
+
+    def one(s):
+        try:
+            if a.offline:
+                res = chart(s, "60d", a)
+            else:
+                try:
+                    res = chart(s, "60d", saved)
+                except (Err, OSError, ValueError):
+                    res = chart(s, "60d", a)
+                    p = os.path.join(keep, s + ".json.gz")
+                    with gzip.open(p + ".tmp", "wt", encoding="utf-8") as fh:
+                        json.dump({"chart": {"result": [res]}}, fh)
+                    os.replace(p + ".tmp", p)
+            return s, {d: pack(D) for d, D in sessions(res, now).items() if d < today.isoformat() or done}
+        except Err:
+            return s, None
+    if not a.offline:
+        os.makedirs(keep, exist_ok=True)
+    with ThreadPoolExecutor(6) as ex:
+        got = dict(ex.map(one, syms))
+    return {s: v for s, v in got.items() if v}, sorted(s for s, v in got.items() if not v)
+
+
+def backtest(bars, c, cap, seed=19):
+    """Every breakout the live rule would have called, on the standard plan. Each is paired with a
+    control: a random other stock that had NOT broken out, bought at the same minute with the
+    same percentage stop and target. -> (rows, signals with no plan, signals missing bars)"""
+    cutoff, rng = hhmm(c["no_entries_after"]), random.Random(seed)
+    rows, no_plan, missing = [], 0, 0
+    for d in sorted({d for v in bars.values() for d in v}):
+        day, trig = {s: unpack(v[d]) for s, v in sorted(bars.items()) if d in v}, {}
+        for s, D in day.items():
+            t = orb_trigger(D)
+            if t:
+                trig[s] = t
+        names = list(trig)
+        for s, (hi, lo, k) in trig.items():
+            D = day[s]
+            if k is None or bar_end(k) > cutoff or D[k]["c"] > cap:
+                continue
+            sig = {"price": D[k]["c"], "or_high": hi, "or_low": lo}
+            try:
+                p = standard_plan(sig, c)
+            except Err:
+                no_plan += 1
+                continue
+            g = play(D, k + 1, p["entry"], p["stop"], p["target"], c)
+            if g is None:
+                missing += 1
+                continue
+            row = dict(g, date=d, symbol=s, time=clock(bar_end(k)), risk_pct=100 * p["risk"] / p["entry"])
+            b = D.get(k + 1)  # five minutes late, same stop and target; no trade if it is already over
+            if b and b["l"] > p["stop"] and b["h"] < p["target"]:
+                late = play(D, k + 2, b["c"], p["stop"], p["target"], c)
+                if late:
+                    row["late"] = late["rupees"]
+            for o in rng.sample(names, min(len(names), 40)):
+                x, ok = day[o], trig[o][2]
+                if o == s or k not in x or x[k]["c"] > cap or (ok is not None and ok <= k):
+                    continue
+                e = x[k]["c"]
+                h = play(x, k + 1, e, e * p["stop"] / p["entry"], e * p["target"] / p["entry"], c)
+                if h:
+                    row["control"] = h["r"]
+                    break
+            rows.append(row)
+    return rows, no_plan, missing
+
+
+def by_day(rows, key):
+    """Each day's average, so a busy day counts once: its signals move together."""
+    out = {}
+    for x in rows:
+        v = key(x)
+        if v is not None:
+            out.setdefault(x["date"], []).append(v)
+    return [statistics.fmean(v) for _, v in sorted(out.items())]
+
+
+def mean_range(v):
+    """Average and its 95% range, or None for the range under 20 days."""
+    m = statistics.fmean(v)
+    if len(v) < 20:
+        return m, None
+    half = t_crit(0.025, len(v) - 1) * statistics.stdev(v) / math.sqrt(len(v))
+    return m, (m - half, m + half)
+
+
+def cmd_backtest(a, now):
+    c = config(a)
+    cap, syms = a.max_price or c["budget"], pick_symbols(a)
+    bars, failed = past_bars(syms, a, now)
+    if not bars:
+        raise Err("no past prices came back from Yahoo: try again in a few minutes")
+    rows, no_plan, missing = backtest(bars, c, cap, a.seed)
+    if not rows:
+        raise Err("no breakouts to test in this data")
+    save(os.path.join(a.dir, "backtest.json"), {"made": now.strftime("%Y-%m-%d %H:%M"), "rows": rows})
+    days = sorted({x["date"] for x in rows})
+    n = {k: 100 * sum(x["res"] == k for x in rows) / len(rows) for k in ("target", "stop", "open")}
+    net, span = mean_range(by_day(rows, lambda x: x["r"]))
+    gross = statistics.fmean(by_day(rows, lambda x: x["gross"]))
+    money = by_day(rows, lambda x: x["rupees"])
+    R = lambda s: "likely range %+.2fR to %+.2fR" % s if s else "too few days for a range: 20 needed"
+
+    print("TEST OF THE PAST: opening-range breakout, midpoint stop, 2R target, out by %s." % c["flat_by"])
+    print("%d breakouts in %d of %d stocks over %d sessions, %s to %s." % (
+        len(rows), len({x["symbol"] for x in rows}), len(syms), len(days), days[0], days[-1]))
+    if failed:
+        print("%sNo data for %d stock(s): %s%s" % ("PARTIAL. " if len(failed) > len(syms) / 20 else "", len(failed),
+              ", ".join(failed[:8]), "..." if len(failed) > 8 else ""))
+    print("Left out: %d with a stop too close to plan, %d with missing prices.\n" % (no_plan, missing))
+    print("  target hit %.0f%%, stop hit %.0f%%, neither by %s %.0f%%" % (n["target"], n["stop"], c["flat_by"], n["open"]))
+    print("  before charges  %+.2fR a trade" % gross)
+    print("  after charges   %+.2fR a trade, %s" % (net, R(span)))
+    print("  in rupees       %+.0f a trade with a %s budget, %.0f%% of days positive" % (
+        statistics.fmean(money), rs(c["budget"]), 100 * sum(x > 0 for x in money) / len(money)))
+    half = len(days) // 2
+    if half:
+        older, newer = ([x for x in rows if (x["date"] < days[half]) == w] for w in (True, False))
+        print("  older half %+.2fR, newer half %+.2fR" % tuple(statistics.fmean(by_day(h, lambda x: x["r"])) for h in (older, newer)))
+    late = [x for x in rows if "late" in x]
+    if late:
+        print("  bought 5 minutes late: %+.0f rupees a trade" % statistics.fmean(by_day(late, lambda x: x["late"])))
+    pair = [x for x in rows if "control" in x]
+    if pair:
+        ctl = statistics.fmean(by_day(pair, lambda x: x["control"]))
+        gap, gs = mean_range(by_day(pair, lambda x: x["r"] - x["control"]))
+        print("\nDoes the breakout itself help? Random stocks with no breakout, bought at the same minutes: %+.2fR." % ctl)
+        print("  breakout minus random: %+.2fR, %s" % (gap, R(gs)))
+    print()
+    if not span:
+        print("VERDICT: too little data to judge.")
+    elif span[0] > 0:
+        print("VERDICT: it made money after charges by more than luck would usually explain, in this one period.")
+    elif span[1] < 0:
+        print("VERDICT: it lost money after charges, by more than bad luck would usually explain.")
+    else:
+        print("VERDICT: not proven. The result is small enough to be luck, either way.")
+    print("This is %d sessions of one market. The stock list is today's, so it leans toward past winners." % len(days))
+    print("It does not count toward the gate: only live, logged trades do. " + NOTE)
+    return 0
+
+
+# ------------------------------------------------------------------ what separates winners
+
+HOLDOUT = 20     # newest sessions, kept out of the search and used once
+MIN_DAYS, MIN_TRADES = 25, 300  # a group smaller than this in the search days is ignored
+FEATURES = {     # what each number is, and names for its low, middle and high third
+    "volume": ("volume so far against the stock's usual by that time", ("light", "normal", "heavy")),
+    "gap": ("open against the previous close", ("low", "middle", "high")),
+    "time": ("time of the breakout", ("early", "middle", "late")),
+    "market": ("average stock since the open, at that minute", ("weak", "middle", "strong")),
+    "rsi": ("daily RSI at the previous close", ("low", "middle", "high")),
+    "stop": ("distance to the stop", ("tight", "middle", "wide")),
+    "trend": ("previous close against its 20-day average", ("low", "middle", "high"))}
+
+
+def add_features(rows, bars, daily):
+    """Adds x["f"] to each row, using only what was known when the breakout bar closed."""
+    vol, move = {}, {}
+    for s, v in bars.items():
+        for d, x in v.items():
+            tot, cum = 0.0, []
+            for k in range(BARS):
+                b = x[5 * k + 4]
+                tot += b if k and b == b else 0.0  # Yahoo leaves the 9:15 bar's volume at zero on most days
+                cum.append(tot)
+                c0, ck = x[0], x[5 * k + 3]
+                if c0 == c0 and ck == ck:
+                    m = move.setdefault((d, k), [0.0, 0])
+                    m[0] += ck / c0 - 1
+                    m[1] += 1
+            vol.setdefault(s, {})[d] = cum
+    for x in rows:
+        s, d, k = x["symbol"], x["date"], (hhmm(x["time"]) - OPEN) // 5 - 1
+        past = [vol[s][e][k] for e in sorted(vol[s]) if e < d][-20:]
+        usual = statistics.fmean(past) if len(past) >= 10 else 0
+        cl = [c for e, c in daily.get(s, []) if e < d]
+        m, f = move[d, k], {"time": k, "stop": x["risk_pct"]}
+        if usual > 0:
+            f["volume"] = vol[s][d][k] / usual
+        if m[1] >= 50:
+            f["market"] = 100 * m[0] / m[1]
+        if cl and bars[s][d][0] == bars[s][d][0]:
+            f["gap"] = 100 * (bars[s][d][0] / cl[-1] - 1)
+        if len(cl) >= 30:
+            f["rsi"] = rsi(cl)
+            f["trend"] = 100 * (cl[-1] / statistics.fmean(cl[-20:]) - 1)
+        x["f"] = f
+    return rows
+
+
+def group_days(rows, cuts):
+    """{group: {date: [sum of R, trades]}} for every third of every number, and every pair of them."""
+    out = {}
+    for x in rows:
+        tags = [(n, (v > cuts[n][0]) + (v > cuts[n][1])) for n, v in sorted(x["f"].items()) if n in cuts]
+        for i, g in enumerate(tags):
+            for key in [(g,)] + [(g, h) for h in tags[i + 1:]]:
+                y = out.setdefault(key, {}).setdefault(x["date"], [0.0, 0])
+                y[0] += x["r"]
+                y[1] += 1
+    return out
+
+
+def study(rows):
+    """Search the older sessions only, pick the steadiest group, then look at it once in the newest."""
+    days = sorted({x["date"] for x in rows})
+    if len(days) < HOLDOUT + MIN_DAYS:
+        raise Err("only %d sessions: %d needed" % (len(days), HOLDOUT + MIN_DAYS))
+    first = days[-HOLDOUT]
+    old, new = [x for x in rows if x["date"] < first], [x for x in rows if x["date"] >= first]
+    cuts = {}
+    for n in FEATURES:
+        v = sorted(x["f"][n] for x in old if n in x["f"])
+        if len(v) >= 3 * MIN_TRADES:
+            cuts[n] = (v[len(v) // 3], v[2 * len(v) // 3])
+    found = []
+    for g, by in group_days(old, cuts).items():
+        v, n = [a / b for a, b in by.values()], sum(b for _, b in by.values())
+        if len(v) < MIN_DAYS or n < MIN_TRADES:
+            continue
+        m, sd = statistics.fmean(v), statistics.stdev(v)
+        found.append({"group": g, "r": m, "score": m / (sd / math.sqrt(len(v))) if sd else 0.0, "n": n, "days": len(v)})
+    if not found:
+        raise Err("no group is big enough to judge")
+    found.sort(key=lambda x: -x["score"])
+    best = found[0]
+    by = group_days(new, cuts).get(best["group"], {})
+    v = [a / b for a, b in by.values()]
+    final = {"days": len(v), "n": sum(b for _, b in by.values())}
+    if v:
+        final["r"] = statistics.fmean(v)
+        if len(v) >= 12:
+            half = t_crit(0.025, len(v) - 1) * statistics.stdev(v) / math.sqrt(len(v))
+            final["range"] = (final["r"] - half, final["r"] + half)
+    final["all"] = statistics.fmean(by_day(new, lambda x: x["r"]))
+    return {"old": (days[0], days[-HOLDOUT - 1]), "new": (first, days[-1]), "cuts": cuts, "found": found, "final": final,
+            "all": statistics.fmean(by_day(old, lambda x: x["r"])), "passed": final.get("range", (-1,))[0] > 0}
+
+
+def group_name(g):
+    return " + ".join("%s %s" % (n, FEATURES[n][1][i]) for n, i in g)
+
+
+def study_text(z):
+    f, out = z["final"], []
+    single = {x["group"][0]: x for x in z["found"] if len(x["group"]) == 1}
+    out.append("WHAT SEPARATES WINNERS? Average R after charges. All figures are per trade, each day counted once.")
+    out.append("\n1. Search, older days only (%s to %s). Every breakout: %+.2fR" % (z["old"] + (z["all"],)))
+    for n, (what, names) in FEATURES.items():
+        if n in z["cuts"]:
+            out.append("   %-7s %s   (%s)" % (n, "  ".join("%s %s" % (names[i], "%+.2f" % single[n, i]["r"] if (n, i) in single
+                       else "n/a") for i in range(3)), what))
+    up = sum(x["r"] > 0 for x in z["found"])
+    out.append("   %d groups and pairs tried, %d made money on these days. Steadiest:" % (len(z["found"]), up))
+    for x in z["found"][:5]:
+        out.append("   %+.2fR  %s  (%d trades, %d days)" % (x["r"], group_name(x["group"]), x["n"], x["days"]))
+    best = z["found"][0]["group"]
+    out.append("\n2. One final test of the steadiest, newest days (%s to %s): %s" % (z["new"] + (group_name(best),)))
+    for n, i in best:
+        lo, hi = z["cuts"][n]
+        g = lambda v: clock(bar_end(int(v))) if n == "time" else "%.2f" % v
+        out.append("   %s %s means %s" % (n, FEATURES[n][1][i], ("up to " + g(lo), "%s to %s" % (g(lo), g(hi)), "above " + g(hi))[i]))
+    if "r" in f:
+        out.append("   %+.2fR a trade over %d trades on %d days, %s. Every breakout: %+.2fR" % (f["r"], f["n"], f["days"],
+                   "likely range %+.2fR to %+.2fR" % tuple(f["range"]) if "range" in f else "too few days for a range", f["all"]))
+    if z["passed"]:
+        out.append("\nVERDICT: PROMISING. It also made money on days it had not seen. Try it on paper: this is %d days, not proof." % f["days"])
+    elif f.get("r", -1) > 0:
+        out.append("\nVERDICT: NOT PROVEN. It was above zero on the new days, but luck could explain that.")
+    else:
+        out.append("\nVERDICT: NO EDGE FOUND. The best idea from the older days did not make money on the new ones.")
+    out.append("The newest days are now used up: testing other groups on them would be picking by luck. " + NOTE)
+    return "\n".join(out)
+
+
+def cmd_study(a, now):
+    c, path = config(a), os.path.join(a.dir, "study.json")
+    cap, syms, saved = a.max_price or c["budget"], pick_symbols(a), load(path)
+    bars, failed = past_bars(syms, a, now)
+    if not bars or len(failed) > len(syms) / 20:
+        raise Err("prices are missing for %d of %d stocks: run it again in a few minutes" % (len(failed), len(syms)))
+    if saved:
+        fresh = len({d for v in bars.values() for d in v if d > saved["last"]})
+        if fresh < HOLDOUT:
+            print(saved["text"])
+            print("\nThis is the saved result. A new study needs %d sessions nobody has looked at; there are %d." % (HOLDOUT, fresh))
+            return 0 if saved["passed"] else 1
+    if a.offline:
+        daily = {s: [(d, unpack(x)[max(unpack(x))]["c"]) for d, x in sorted(v.items())] for s, v in bars.items()}
+    else:
+        daily = {s: daily_closes(x, now) for s, x in spark(list(bars), "1y", "1d").items()}
+        if len(daily) < 0.95 * len(bars):
+            raise Err("daily prices came back for only %d of %d stocks: run it again in a few minutes" % (len(daily), len(bars)))
+    z = study(add_features(backtest(bars, c, cap)[0], bars, daily))
+    text = study_text(z)
+    save(path, {"made": now.strftime("%Y-%m-%d %H:%M"), "last": z["new"][1], "passed": z["passed"], "text": text, "detail": z})
+    print(text)
+    return 0 if z["passed"] else 1
+
+
+# ------------------------------------------------------------------ the daily setups over years
+
+SETUPS = ("breakout_20d", "bull_flag", "reclaim_ma20", "oversold", "oversold_bounce")
+HOLDS = (5, 10, 20)   # sessions, counting the day of purchase
+FINAL_YEARS = 3       # newest years, kept out of the search and used once
+JUMP = 0.30           # an overnight move this big is nearly always a demerger or a data error
+
+
+def setups_by_day(c):
+    """find_setups for every day at once: [tags] per close, None before there are 30."""
+    out, ag, al, r = [], 0.0, 0.0, None
+    for i, last in enumerate(c):
+        rp = r
+        if i:
+            g, lo = max(0.0, last - c[i - 1]), max(0.0, c[i - 1] - last)
+            if i <= 14:
+                ag, al = ag + g / 14, al + lo / 14
+            else:
+                ag, al = (ag * 13 + g) / 14, (al * 13 + lo) / 14
+            if i >= 14:
+                r = 100 - 100 / (1 + ag / al) if al else 100.0
+        if i < 29:
+            out.append(None)
+            continue
+        before, tags = c[i - 20:i], []
+        if last > max(before):
+            tags.append("breakout_20d")
+        if c[i - 5] / c[i - 15] - 1 > 0.10:
+            w = c[i - 4:i + 1]
+            if (max(w) - min(w)) / last < 0.05:
+                tags.append("bull_flag")
+        s = sum(before)
+        if c[i - 1] < s / 20 and last > (s - before[0] + last) / 20:
+            tags.append("reclaim_ma20")
+        if r < 30:
+            tags.append("oversold")
+        if rp is not None and rp < 30 and last > c[i - 1]:
+            tags.append("oversold_bounce")
+        out.append(tags)
+    return out
+
+
+def swing_exits(rows, j, stop, target):
+    """Buy at the open of day j. For each holding limit: (result, exit price). The stop comes before
+    the target inside a day, a gap through the stop fills at the open, and nothing fills on a day
+    locked at one price."""
+    done, out = None, []
+    for n in range(1, HOLDS[-1] + 1):
+        _, o, h, l, c, _ = rows[j + n - 1]
+        if done is None and h > l:
+            if l <= stop:
+                done = ("stop", min(stop, o))
+            elif h >= target:
+                done = ("target", target)
+        if n in HOLDS:
+            out.append(done or ("time", c))
+    return out
+
+
+def swing_stock(job):
+    """One stock: what every tradable day returned, and the days a setup fired. Signals use the
+    close; the buy is at the next open, with a stop 2 ATR below and a target 4 ATR above."""
+    rows, c = job
+    closes, last = [x[4] for x in rows], HOLDS[-1]
+    tags, tr, bad = setups_by_day(closes), [0.0], [0]
+    for p, x in zip(rows, rows[1:]):
+        tr.append(max(x[2], p[4]) - min(x[3], p[4]))
+        far = (dt.date.fromisoformat(x[0]) - dt.date.fromisoformat(p[0])).days > 10
+        bad.append(bad[-1] + (far or abs(x[1] / p[4] - 1) > JUMP))
+    base, trades, dropped, slip = {}, [], 0, c["slippage_pct"] / 100
+    for i in range(29, len(rows) - last):
+        j = i + 1
+        o = rows[j][1]
+        if closes[i] * rows[i][5] < c["min_turnover"] or o * (1 + slip) > c["budget"] or rows[j][2] == rows[j][3]:
+            continue
+        if bad[j + last - 1] > bad[i - 20]:
+            dropped += 1
+            continue
+        atr = sum(tr[i - 13:i + 1]) / 14
+        stop, target = o - 2 * atr, o + 4 * atr
+        if not 0 < stop < o:
+            continue
+        buy, res = o * (1 + slip), []
+        qty = int(c["budget"] // buy)
+        for how, px in swing_exits(rows, j, stop, target):
+            sell = px if how == "target" else px * (1 - slip)
+            net = (qty * (sell - buy) - delivery_charges(qty * buy, qty * sell)) / (qty * buy)
+            res.append((100 * net, 100 * (px / o - 1), how))
+        d = rows[j][0]
+        b = base.setdefault(d, [0] + [0.0] * len(HOLDS))
+        b[0] += 1
+        for n, x in enumerate(res):
+            b[n + 1] += x[0]
+        if tags[i]:
+            trades.append((d, tags[i], res))
+    return base, trades, dropped
+
+
+def swing_run(jobs):
+    """Every stock, several at a time. -> ({date: average of every tradable stock}, trades, dropped)"""
+    base, trades, dropped = {}, [], 0
+    if len(jobs) < 20:
+        parts = map(swing_stock, jobs)
+    else:
+        ex = ProcessPoolExecutor(min(6, os.cpu_count() or 1))
+        parts = ex.map(swing_stock, jobs, chunksize=10)
+    for b, tr, n in parts:
+        for d, v in b.items():
+            w = base.setdefault(d, [0.0] * len(v))
+            for i, x in enumerate(v):
+                w[i] += x
+        trades += tr
+        dropped += n
+    return {d: [v[0]] + [x / v[0] for x in v[1:]] for d, v in base.items()}, trades, dropped
+
+
+def months(rows):
+    """[(date, value)] -> each month's average: trades in one month move together."""
+    out = {}
+    for d, v in rows:
+        out.setdefault(d[:7], []).append(v)
+    return [statistics.fmean(v) for _, v in sorted(out.items())]
+
+
+def t_score(v):
+    sd = statistics.stdev(v) if len(v) > 1 else 0
+    return statistics.fmean(v) / (sd / math.sqrt(len(v))) if sd else 0.0
+
+
+def swing_judge(base, trades):
+    """Choose setup and holding limit on the older years, then look once at the newest."""
+    end = dt.date.fromisoformat(max(base))
+    first = (end - dt.timedelta(days=round(365.25 * FINAL_YEARS))).isoformat()
+    # a trade bought just before the line would still be open after it, so those are left out
+    stop = (dt.date.fromisoformat(first) - dt.timedelta(days=45)).isoformat()
+    era = {"old": lambda d: d < stop, "new": lambda d: d >= first}
+
+    def measure(setup, n, when):
+        pick = [(d, r[n]) for d, tags, r in trades if setup in tags and era[when](d)]
+        if not pick:
+            return None
+        net, gap = months([(d, r[0]) for d, r in pick]), months([(d, r[0] - base[d][n + 1]) for d, r in pick])
+        return {"setup": setup, "hold": HOLDS[n], "n": len(pick), "months": len(net), "net": statistics.fmean(net),
+                "gap": statistics.fmean(gap), "gross": statistics.fmean(months([(d, r[1]) for d, r in pick])),
+                "score": min(t_score(net), t_score(gap)), "net_range": mean_range(net)[1], "gap_range": mean_range(gap)[1],
+                "won": 100 * sum(r[0] > 0 for _, r in pick) / len(pick)}
+    found = [m for s in SETUPS for n in range(len(HOLDS)) for m in [measure(s, n, "old")]
+             if m and m["months"] >= 40 and m["n"] >= MIN_TRADES]
+    if not found:
+        raise Err("not enough history to judge any setup")
+    found.sort(key=lambda m: -m["score"])
+    best = found[0]
+    final = measure(best["setup"], HOLDS.index(best["hold"]), "new")
+    avg = {w: [statistics.fmean(months([(d, v[n + 1]) for d, v in base.items() if era[w](d)])) for n in range(len(HOLDS))]
+           for w in era}
+    passed = bool(final and final["net_range"] and final["net_range"][0] > 0 and final["gap_range"][0] > 0)
+    return {"old": (min(base), max(d for d in base if d < stop)), "new": (first, max(base)), "found": found, "final": final,
+            "avg": avg, "passed": passed}
+
+
+def swing_text(z, c, stocks, dropped):
+    f, by, out = z["final"], {(m["setup"], m["hold"]): m for m in z["found"]}, []
+    out.append("THE DAILY SETUPS OVER YEARS: buy at the next open, stop 2 ATR below, target 4 ATR above, out after 5, 10 or 20 sessions.")
+    out.append("%d stocks. Results are %% of the money in the trade, after delivery charges on %s. Each month counts once." % (stocks, rs(c["budget"])))
+    out.append("\n1. Search, older years only (%s to %s), by longest hold. In brackets: against the average stock bought the same day." % z["old"])
+    out.append("   %-16s %s" % ("", "".join("%22s" % ("%d sessions" % h) for h in HOLDS)))
+    for s in SETUPS:
+        out.append("   %-16s %s" % (s, "".join("%22s" % ("%+.2f%% (%+.2f%%)" % (by[s, h]["net"], by[s, h]["gap"]) if (s, h) in by
+                                                        else "too few") for h in HOLDS)))
+    out.append("   %-16s %s" % ("average stock", "".join("%22s" % ("%+.2f%%          " % v) for v in z["avg"]["old"])))
+    b = z["found"][0]
+    out.append("\n2. One final test of the steadiest, newest %d years (%s to %s): %s, up to %d sessions" % (
+        (FINAL_YEARS,) + z["new"] + (b["setup"], b["hold"])))
+    if f:
+        r = lambda x: "likely range %+.2f%% to %+.2f%%" % tuple(x) if x else "too few months for a range"
+        out.append("   %+.2f%% a trade after charges, %s (%d trades, %d months, %.0f%% made money)" % (
+            f["net"], r(f["net_range"]), f["n"], f["months"], f["won"]))
+        out.append("   %+.2f%% before charges. Against the average stock bought the same day: %+.2f%%, %s" % (f["gross"], f["gap"], r(f["gap_range"])))
+    if z["passed"]:
+        out.append("\nVERDICT: PROMISING. It made money after charges and beat the average stock in years it had not seen. Try it on paper.")
+    elif f and f["net"] > 0 and f["gap"] > 0:
+        out.append("\nVERDICT: NOT PROVEN. Ahead on both counts in the new years, but luck could explain it.")
+    elif f and f["net"] > 0:
+        out.append("\nVERDICT: NO EDGE FOUND. It made money only because stocks rose: the average stock did as well or better.")
+    else:
+        out.append("\nVERDICT: NO EDGE FOUND. The best setup from the older years did not make money in the new ones.")
+    out.append("Companies that were delisted or moved out of the EQ series are missing, which flatters every number here.")
+    out.append("%d stock-days were left out around demergers, long halts and data errors. The newest years are now used up. %s" % (dropped, NOTE))
+    return "\n".join(out)
+
+
+def past_days(syms, a, now):
+    """{symbol: [(date, open, high, low, close, volume)]} for 10 years, and the symbols that failed.
+    Kept for the day, so a broken download resumes."""
+    done = mins_of(now) >= CLOSE + 15
+    upto = (now.date() if done else now.date() - dt.timedelta(days=1)).isoformat()
+    keep = os.path.join(a.dir, "years", upto)
+    os.makedirs(keep, exist_ok=True)
+
+    def one(s):
+        p = os.path.join(keep, s + ".json")
+        try:
+            rows = load(p)
+        except Err:
+            rows = None
+        if rows is None:
+            try:
+                res = (yahoo("/v8/finance/chart/%s.NS?range=10y&interval=1d" % urllib.parse.quote(s, safe=""))["chart"]["result"] or [None])[0]
+                q = res["indicators"]["quote"][0]
+                rows = {}
+                for x in zip(res.get("timestamp") or [], q["open"], q["high"], q["low"], q["close"], q["volume"]):
+                    d = dt.datetime.fromtimestamp(x[0], IST).date().isoformat()
+                    if None not in x[1:5] and min(x[1:5]) > 0 and d <= upto:
+                        rows[d] = [round(y, 4) for y in x[1:5]] + [x[5] or 0]
+                rows = [[d] + v for d, v in sorted(rows.items())]
+                save(p, rows)
+            except (Err, KeyError, TypeError):
+                return s, None
+        return s, rows
+    with ThreadPoolExecutor(8) as ex:
+        got = dict(ex.map(one, syms))
+    return {s: v for s, v in got.items() if v}, sorted(s for s, v in got.items() if v is None)
+
+
+def cmd_swing(a, now):
+    c, path = config(a), os.path.join(a.dir, "swing.json")
+    z = load(path)
+    if z:
+        print(z["text"] + "\n\nThis is the saved result. The newest years have been used, so it does not run again.")
+        return 0 if z["passed"] else 1
+    if a.offline:
+        raise Err("swing needs live downloads")
+    syms = [symbol(s) for s in re.split(r"[,\s]+", a.symbols) if s] if a.symbols else sorted(universe(a)["names"])
+    data, failed = past_days(syms, a, now)
+    if len(failed) > len(syms) / 20:
+        raise Err("prices are missing for %d of %d stocks: run it again to fetch the rest" % (len(failed), len(syms)))
+    print("Prices for %d of %d stocks%s." % (len(data), len(syms), "; none for " + ", ".join(failed[:8]) if failed else ""))
+    if a.fetch_only:
+        return 0
+    base, trades, dropped = swing_run([(v, c) for _, v in sorted(data.items())])
+    if not base:
+        raise Err("no tradable days in this data")
+    z = swing_judge(base, trades)
+    text = swing_text(z, c, len(data), dropped)
+    save(path, {"made": now.strftime("%Y-%m-%d %H:%M"), "passed": z["passed"], "text": text, "detail": z})
+    print(text)
+    return 0 if z["passed"] else 1
+
+
 def parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--dir", default="trader-india", help="folder for its files")
@@ -1217,6 +1810,18 @@ def parser():
     add("ticket", cmd_ticket, "limit check and broker instructions")
     add("watch", cmd_watch, "check the open trade once")
     add("grade", cmd_grade, "after the close: grade every signal and trade")
+    q = add("backtest", cmd_backtest, "test the breakout rule on the last 60 days")
+    q.add_argument("--symbols")
+    q.add_argument("--all", action="store_true", help="every EQ stock, not only the Nifty 500")
+    q.add_argument("--max-price", type=float, help="default: your budget")
+    q.add_argument("--seed", type=int, default=19, help="picks the random comparison stocks")
+    q = add("study", cmd_study, "which breakouts did better, checked once on unseen days")
+    q.add_argument("--symbols")
+    q.add_argument("--all", action="store_true", help="every EQ stock, not only the Nifty 500")
+    q.add_argument("--max-price", type=float, help="default: your budget")
+    q = add("swing", cmd_swing, "the daily setups over 10 years, checked once on unseen years")
+    q.add_argument("--symbols", help="default: every EQ stock")
+    q.add_argument("--fetch-only", action="store_true", help="download the prices and stop")
     add("gate", cmd_gate, "has the method earned real money yet")
     q = add("log", cmd_log, "record a fill, or list them")
     q.add_argument("side", nargs="?", choices=("buy", "sell"))

@@ -1,5 +1,5 @@
 """Offline tests. Chart: made-up prices from make_demo.py, no market data."""
-import contextlib, io, os, sys, tempfile, unittest
+import contextlib, io, os, random, sys, tempfile, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import india as I
@@ -270,6 +270,214 @@ class T(unittest.TestCase):
         self.assertAlmostEqual(e["random"], 0.5)
         self.assertGreater(e["beats"], 0.99)
         self.assertLess(I.evidence(sig, pick("B"))["beats"], 0.01)
+
+    # ---- the backtest
+
+    def days(self, *paths):
+        """Packed days from lists of (high, low, close) after a 98-102 opening range (midpoint 100)."""
+        out = {}
+        for i, path in enumerate(paths):
+            rows = [(100, 102, 98, 100)] * 3 + [(c, h, l, c) for h, l, c in path]
+            rows += [(path[-1][2],) * 4] * (75 - len(rows))
+            out["2026-12-%02d" % (i + 1)] = I.pack(self.bars(*rows))
+        return out
+
+    def test_pack(self):
+        D = self.bars((1, 2, 0.5, 1.5), (3, 4, 2, 3.5))
+        D[70] = D.pop(1)
+        self.assertEqual(I.unpack(I.pack(D)), D)
+
+    def test_backtest_by_hand(self):
+        c = dict(I.DEFAULTS, slippage_pct=0)
+        up, down = (103, 101, 103), (103, 100.5, 103)          # breaks out at 103: stop 100, target 109
+        bars = {"WIN": self.days([up, (110, 103, 109.5)]), "LOSE": self.days([down, (103, 99, 100.5)]),
+                "FLAT": self.days([(101, 99, 100)])}
+        tardy = {"TARDY": self.days([(101, 99, 100)] * 62 + [up])}
+        self.assertEqual(I.backtest(tardy, c, 4600)[0], [])    # broke out after 14:30
+        rows, no_plan, missing = I.backtest(bars, c, 4600)
+        got = {x["symbol"]: x for x in rows}
+        self.assertEqual(set(got), {"WIN", "LOSE"})            # FLAT never broke out
+        self.assertEqual((got["WIN"]["res"], got["LOSE"]["res"]), ("target", "stop"))
+        self.assertAlmostEqual(got["WIN"]["gross"], 2)
+        self.assertAlmostEqual(got["LOSE"]["gross"], -1)
+        q = 4600 // 103
+        self.assertAlmostEqual(got["WIN"]["rupees"], q * 6 - I.charges(q * 103, q * 109))
+        self.assertAlmostEqual(got["LOSE"]["rupees"], -q * 3 - I.charges(q * 103, q * 100))
+        self.assertNotIn("late", got["WIN"])                   # over within five minutes: no late trade
+        self.assertLess(got["WIN"]["control"], 0)              # a flat stock loses only the charges
+        self.assertGreater(got["WIN"]["control"], -0.1)
+        self.assertEqual(I.backtest(bars, c, 102)[0], [])      # over the price cap
+
+    def test_backtest_matches_grading(self):
+        res = I.chart("DEMO", "60d", type("A", (), {"offline": os.path.join(HERE, "charts")}))
+        D = I.sessions(res, I.parse_now("2027-01-01 18:00"))
+        rows, _, _ = I.backtest({"DEMO": {d: I.pack(x) for d, x in D.items()}}, I.DEFAULTS, 4600)
+        self.assertGreater(len(rows), 20)
+        for x in rows:
+            hi, lo, k = I.orb_trigger(D[x["date"]])
+            s = {"price": D[x["date"]][k]["c"], "time": x["time"], "or_high": hi, "or_low": lo}
+            self.assertEqual(I.grade_signal(s, D[x["date"]], I.DEFAULTS), {"res": x["res"], "r": x["r"]})
+
+    def test_backtest_cannot_see_ahead(self):
+        """Changing prices after the signal must not change which signals exist, or when."""
+        D = I.sessions(I.chart("DEMO", "60d", type("A", (), {"offline": os.path.join(HERE, "charts")})),
+                       I.parse_now("2027-01-01 18:00"))
+        key = lambda B: [(x["date"], x["time"], x["risk_pct"]) for x in I.backtest({"X": B}, I.DEFAULTS, 4600)[0]]
+        same, bent = {d: I.pack(x) for d, x in D.items()}, {}
+        for d, x in D.items():
+            t = I.orb_trigger(x)
+            k = t[2] if t and t[2] is not None else 99
+            bent[d] = I.pack({i: (b if i <= k else {y: z * 1.05 for y, z in b.items()}) for i, b in x.items()})
+        self.assertEqual(key(same), key(bent))
+
+    def test_backtest_command(self):
+        self.real()
+        rc, out = self.run_("backtest", "--symbols", "DEMO", now="2027-01-01 12:00")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("to 2026-12-31", out)                    # today is unfinished, so it is left out
+        self.assertIn("VERDICT", out)
+        self.assertEqual(out, self.run_("backtest", "--symbols", "DEMO", now="2027-01-01 12:00")[1])
+        self.assertFalse(os.path.exists(os.path.join(self.t.name, "signals.json")))
+        self.assertIn("LOCKED", self.run_("gate")[1])
+
+    # ---- the study
+
+    def made_up(self, seed, edge_old=0.0, edge_new=0.0):
+        """60 days x 120 trades losing 0.2R on average; heavy volume gets an edge."""
+        rng, rows = random.Random(seed), []
+        for d in range(60):
+            for _ in range(120):
+                f = {n: rng.random() for n in I.FEATURES}
+                r = rng.gauss(-0.2, 1.2) + (f["volume"] > 2 / 3) * (edge_old if d < 40 else edge_new)
+                rows.append({"date": "d%02d" % d, "r": r, "f": f})
+        return rows
+
+    def test_study_finds_a_real_edge(self):
+        z = I.study(self.made_up(1, 0.8, 0.8))
+        self.assertIn(("volume", 2), z["found"][0]["group"])
+        self.assertTrue(z["passed"])
+        self.assertIn("PROMISING", I.study_text(z))
+
+    def test_study_rejects_an_edge_that_vanished(self):
+        z = I.study(self.made_up(1, 0.8, 0.0))
+        self.assertGreater(z["found"][0]["r"], 0)
+        self.assertFalse(z["passed"])
+
+    def test_study_rejects_luck(self):
+        self.assertEqual(sum(I.study(self.made_up(s))["passed"] for s in range(2, 8)), 0)
+
+    def test_study_search_never_sees_the_newest_days(self):
+        pick = lambda z: (z["cuts"], z["found"])
+        self.assertEqual(pick(I.study(self.made_up(3, 0.5, 0))), pick(I.study(self.made_up(3, 0.5, 9))))
+
+    def test_features_cannot_see_ahead(self):
+        D = I.sessions(I.chart("DEMO", "60d", type("A", (), {"offline": os.path.join(HERE, "charts")})),
+                       I.parse_now("2027-01-01 18:00"))
+        d, k = "2027-01-01", 7
+        daily = [(e, x[max(x)]["c"]) for e, x in sorted(D.items())]
+        row = lambda: [{"symbol": "S0", "date": d, "time": I.clock(I.bar_end(k)), "risk_pct": 1}]
+        bars = {"S%d" % i: {e: I.pack(x) for e, x in D.items()} for i in range(50)}
+        a = I.add_features(row(), bars, {"S0": daily})[0]["f"]
+        self.assertEqual(set(a), set(I.FEATURES))
+        D[d] = {i: (b if i <= k else {y: z * 2 for y, z in b.items()}) for i, b in D[d].items()}
+        bars = {"S%d" % i: {e: I.pack(x) for e, x in D.items()} for i in range(50)}
+        self.assertEqual(a, I.add_features(row(), bars, {"S0": daily[:-1] + [(d, 9e9)]})[0]["f"])
+        self.assertAlmostEqual(a["gap"], 100 * (D[d][0]["o"] / daily[-2][1] - 1))
+
+    def test_study_runs_once_per_fresh_days(self):
+        self.put("study.json", {"last": "2026-12-20", "passed": False, "text": "SAVED", "detail": {}})
+        rc, out = self.run_("study", "--symbols", "DEMO", now="2027-01-01 18:00")
+        self.assertEqual(rc, 1)
+        self.assertIn("SAVED", out)
+
+    # ---- the daily setups over years
+
+    def walk(self, seed, n=400, start="2020-01-01"):
+        rng, c, out = random.Random(seed), 100.0, []
+        d = I.dt.date.fromisoformat(start)
+        while len(out) < n:
+            if d.weekday() < 5:
+                o = c * (1 + rng.gauss(0, 0.004))
+                c = o * (1 + rng.gauss(0, 0.02))
+                out.append((d.isoformat(), o, max(o, c) * 1.005, min(o, c) * 0.995, c, 10 ** 7))
+            d += I.dt.timedelta(days=1)
+        return out
+
+    def test_delivery_charges_by_hand(self):
+        # levies .634 x 1.18 = .74812, tax 20, stamp 1.5, selling fee 15.34
+        self.assertAlmostEqual(I.delivery_charges(10000, 10000), 37.58812, places=5)
+
+    def test_setups_by_day_matches_the_live_scan(self):
+        seen = set()
+        for seed in range(6):
+            c = [x[4] for x in self.walk(seed)]
+            got = I.setups_by_day(c)
+            self.assertEqual(got[:29], [None] * 29)
+            for i in range(29, len(c)):
+                self.assertEqual(got[i], I.find_setups(c[:i + 1])[0], (seed, i))
+                seen.update(got[i])
+        self.assertEqual(seen, set(I.SETUPS))
+
+    def test_swing_exits(self):
+        flat = ("d", 100, 101, 99, 100, 1)
+        ex = lambda *x: I.swing_exits(list(x) + [flat] * 20, 0, 95, 110)
+        self.assertEqual(ex(flat), [("time", 100)] * 3)
+        self.assertEqual(ex(flat, ("d", 90, 92, 89, 91, 1)), [("stop", 90)] * 3)       # overnight gap: worse than the stop
+        self.assertEqual(ex(flat, ("d", 100, 112, 94, 105, 1)), [("stop", 95)] * 3)    # both touched: the stop
+        self.assertEqual(ex(flat, ("d", 115, 116, 112, 113, 1)), [("target", 110)] * 3)
+        locked = ("d", 90, 90, 90, 90, 1)
+        self.assertEqual(ex(flat, locked, ("d", 85, 88, 84, 86, 1))[0], ("stop", 85))  # cannot sell while locked
+        self.assertEqual(ex(*[flat] * 7, ("d", 100, 111, 99, 110, 1)), [("time", 100)] + [("target", 110)] * 2)
+
+    def test_swing_buys_at_the_next_open(self):
+        rows = self.walk(3)
+        base, trades, _ = I.swing_stock((rows, I.DEFAULTS))
+        tags, dates = I.setups_by_day([x[4] for x in rows]), [x[0] for x in rows]
+        self.assertGreater(len(trades), 20)
+        for d, got, _ in trades:
+            self.assertEqual(got, tags[dates.index(d) - 1])
+        self.assertLessEqual(max(base), dates[-20])
+        # prices after the exit window cannot change a result
+        bent = rows[:200] + [(x[0],) + tuple(y * 1.1 for y in x[1:5]) + (x[5],) for x in rows[200:]]
+        early = lambda r: [x for x in I.swing_stock((r, I.DEFAULTS))[1] if x[0] < dates[180]]
+        self.assertEqual(early(rows), early(bent))
+
+    def test_swing_drops_demergers(self):
+        rows = self.walk(4)
+        cut = rows[:200] + [(x[0],) + tuple(y * 0.4 for y in x[1:5]) + (x[5] * 3,) for x in rows[200:]]
+        base, _, dropped = I.swing_stock((cut, I.DEFAULTS))
+        self.assertGreater(dropped, 20)
+        self.assertNotIn(rows[200][0], base)
+        self.assertNotIn(rows[185][0], base)
+
+    def years(self, seed, drift=0.0, old=0.0, new=0.0):
+        """Ten years: all stocks drift, and breakouts add an edge in the old and new years."""
+        rng, base, trades, d = random.Random(seed), {}, [], I.dt.date(2017, 1, 2)
+        while d < I.dt.date(2027, 1, 1):
+            s = d.isoformat()
+            base[s] = [500] + [drift] * 3
+            for setup in I.SETUPS:
+                e = drift + (old if s < "2024" else new) * (setup == "breakout_20d")
+                trades.append((s, [setup], [(rng.gauss(e, 5), 0, "time")] * 3))
+            d += I.dt.timedelta(days=2)
+        return I.swing_judge(base, trades)
+
+    def test_swing_verdicts(self):
+        z = self.years(1, 0, 1.5, 1.5)
+        self.assertEqual(z["found"][0]["setup"], "breakout_20d")
+        self.assertTrue(z["passed"])
+        self.assertFalse(self.years(1, 0, 1.5, 0)["passed"])             # the edge vanished
+        z = self.years(1, 2.0)                                           # everything rose: not an edge
+        self.assertGreater(z["final"]["net_range"][0], 0)
+        self.assertFalse(z["passed"])
+        self.assertEqual(sum(self.years(s)["passed"] for s in range(2, 12)), 0)
+        self.assertIn("VERDICT", I.swing_text(z, I.DEFAULTS, 1, 0))
+
+    def test_swing_runs_once(self):
+        self.put("swing.json", {"passed": False, "text": "SAVED"})
+        rc, out = self.run_("swing")
+        self.assertEqual(rc, 1)
+        self.assertIn("SAVED", out)
 
     def test_after_hours(self):
         for now in ("2027-01-01 15:31", "2027-01-01 09:20", "2027-01-02 10:15"):
